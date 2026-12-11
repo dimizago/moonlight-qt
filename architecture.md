@@ -1938,6 +1938,27 @@ reset, or fallback can recreate the swapchain and restores the cached
 colorspace/HDR hint before the next acquisition. Deterministic tests do not
 establish compositor or physical scanout behavior.
 
+The swapchain colorspace hint comes from `plVkSwapchainColorspaceHint()`.
+Untagged SDR, such as PyroWave frames that carry no colour metadata, is hinted
+as BT.709/BT.1886 and therefore selects an ordinary SDR surface
+(`BT709_NONLINEAR` where the surface offers it, otherwise `SRGB_NONLINEAR`),
+never `VK_COLOR_SPACE_PASS_THROUGH_EXT`. libplacebo's PASS_THROUGH hint path
+waits without a timeout for the retired swapchain's present fences, and under
+Gamescope WSI that wait did not finish after an HDR10 to SDR switch. A
+colorspace change is only recorded where it is detected:
+`renderFrameWithCaptureTiming()`, which renders both fixed-refresh frames and
+default VRR frames, or `activatePreparedFrame()` for frames prepared ahead with
+`MOONLIGHT_VRR_OFFSCREEN_PREPARATION=1`. The hint is applied only inside
+`acquirePendingSwapchainFrame()`, never from render, because a started frame
+holds libplacebo's non-recursive swapchain lock until submit. When an image is
+already held, the frame that reveals the change is still rendered into the
+current target and the next acquisition applies the hint. In the deferred VRR
+path no image is held: `presentAdaptive()` applies the hint while acquiring
+for that same frame and cancels it if the new format no longer matches the
+prepared texture. `MOONLIGHT_PLVK_SWAPCHAIN_TRACE=1` logs every swapchain
+hint, resize, acquire, submit and swap; without it, only the acquire attempts
+that follow a colorspace change are logged.
+
 Gamescope WSI's FIFO compatibility exception is used when Immediate is unavailable
 and the Mailbox experiment is disabled or Mailbox is unavailable. Although the WSI layer sends Mailbox to the underlying
 driver, it forwards the application's original present mode to Gamescope, which

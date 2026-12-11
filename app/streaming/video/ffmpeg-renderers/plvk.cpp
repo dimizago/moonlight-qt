@@ -271,6 +271,12 @@ PlVkRenderer::PlVkRenderer(AVHWDeviceType hwDeviceType, IFFmpegRenderer *backend
 
     m_Log = pl_log_create(PL_API_VER, &logParams);
     m_GpuTrace = GpuTrace::create();
+
+    m_SwapchainTraceAlways = qEnvironmentVariableIntValue("MOONLIGHT_PLVK_SWAPCHAIN_TRACE") == 1;
+    if (m_SwapchainTraceAlways) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "PLVK swapchain: tracing every swapchain operation");
+    }
 }
 
 PlVkRenderer::~PlVkRenderer()
@@ -1225,7 +1231,14 @@ bool PlVkRenderer::createSwapchain(int depth)
         }
         // Restore before resize/start_frame chooses the new surface format.
         // The next frame may have unchanged HDR metadata and skip re-hinting.
-        pl_swapchain_colorspace_hint(m_Swapchain, colorspace);
+        // m_LastColorspace already holds a sanitized swapchain hint (or {}
+        // before the first frame, which must not select PASS_THROUGH either).
+        const pl_color_space restored = plVkSwapchainColorspaceHint(*colorspace);
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "PLVK swapchain: created (depth %d), hinting primaries=%d transfer=%d",
+                    depth, int(restored.primaries), int(restored.transfer));
+        pl_swapchain_colorspace_hint(m_Swapchain, &restored);
+        m_SwapchainColorspacePending = false;
     }
 
     m_SwapchainDepth = depth;
@@ -1561,8 +1574,69 @@ void PlVkRenderer::finishVrrRenderTiming()
 bool PlVkRenderer::submitSwapchainFrame(uint64_t* submissionUs)
 {
     std::lock_guard<std::mutex> lock(m_CommandLock);
-    if (submissionUs) *submissionUs = LiGetMicroseconds();
-    return pl_swapchain_submit_frame(m_Swapchain);
+    const uint64_t startUs = LiGetMicroseconds();
+    if (submissionUs) *submissionUs = startUs;
+    const bool trace = swapchainTraceActive();
+    if (trace) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PLVK swapchain: submit_frame begin");
+    }
+    const bool submitted = pl_swapchain_submit_frame(m_Swapchain);
+    if (trace) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "PLVK swapchain: submit_frame end ok=%d (%llu us)",
+                    int(submitted), static_cast<unsigned long long>(LiGetMicroseconds() - startUs));
+    }
+    return submitted;
+}
+
+void PlVkRenderer::updateSwapchainColorspace(const pl_color_space& source, const char* site)
+{
+    const pl_color_space desired = plVkSwapchainColorspaceHint(source);
+    if (pl_color_space_equal(&desired, &m_LastColorspace)) {
+        return;
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "PLVK swapchain: colorspace change requested at %s: primaries %d->%d transfer %d->%d "
+                "(source primaries=%d transfer=%d, frame pending=%d)",
+                site, int(m_LastColorspace.primaries), int(desired.primaries),
+                int(m_LastColorspace.transfer), int(desired.transfer),
+                int(source.primaries), int(source.transfer), int(m_HasPendingSwapchainFrame));
+    m_LastColorspace = desired;
+    m_SwapchainColorspacePending = true;
+    m_SwapchainTraceFrames = 8;
+}
+
+void PlVkRenderer::applyPendingSwapchainColorspace()
+{
+    if (!m_SwapchainColorspacePending || m_Swapchain == nullptr) {
+        return;
+    }
+    if (m_HasPendingSwapchainFrame) {
+        // libplacebo's colorspace hint takes the swapchain lock that a started
+        // frame keeps until submit. Retry once that frame is submitted.
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "PLVK swapchain: deferring colorspace hint while a frame is pending");
+        return;
+    }
+    m_SwapchainColorspacePending = false;
+
+    const pl_color_space* hint = &m_LastColorspace;
+#ifdef Q_OS_DARWIN
+    // There is a gamma mismatch on macOS between what libplacebo thinks BT.709
+    // should use and what the Metal layer actually displays. Use sRGB for the
+    // swapchain when the incoming frames are BT.709 as a workaround.
+    if (pl_color_space_equal(hint, &pl_color_space_bt709)) {
+        hint = &pl_color_space_srgb;
+    }
+#endif
+    const uint64_t startUs = LiGetMicroseconds();
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "PLVK swapchain: colorspace_hint begin primaries=%d transfer=%d",
+                int(hint->primaries), int(hint->transfer));
+    pl_swapchain_colorspace_hint(m_Swapchain, hint);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "PLVK swapchain: colorspace_hint end (%llu us)",
+                static_cast<unsigned long long>(LiGetMicroseconds() - startUs));
 }
 
 bool PlVkRenderer::submitPendingSwapchainFrame()
@@ -1687,23 +1761,54 @@ bool PlVkRenderer::acquirePendingSwapchainFrame(
     (void) earlyRenderFailureMessage;
 #endif
 
+    // Count acquire attempts, not submits: an occluded window can fail
+    // resize/start_frame on every frame and must not log indefinitely.
+    const bool trace = swapchainTraceActive();
+    if (m_SwapchainTraceFrames > 0) m_SwapchainTraceFrames--;
+    uint64_t stepUs = trace ? LiGetMicroseconds() : 0;
+    const auto traceStep = [&](const char* step, bool ok) {
+        if (!trace) return;
+        const uint64_t nowUs = LiGetMicroseconds();
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PLVK swapchain: %s ok=%d (%llu us)",
+                    step, int(ok), static_cast<unsigned long long>(nowUs - stepUs));
+        stepUs = nowUs;
+    };
+
 #ifndef Q_OS_WIN32
     // With libplacebo's Vulkan backend, swap_buffers() waits for queued
     // presents. Both the legacy and VRR paths need that before acquiring an
     // image so their final submit can remain non-blocking.
+    if (trace) SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PLVK swapchain: swap_buffers begin");
     pl_swapchain_swap_buffers(m_Swapchain);
+    traceStep("swap_buffers end", true);
 #endif
+
+    // No frame is started here, so a pending colorspace change can take the
+    // swapchain lock. resize()/start_frame() then recreate the swapchain.
+    applyPendingSwapchainColorspace();
 
     int vkDrawableW;
     int vkDrawableH;
     SDL_Vulkan_GetDrawableSize(m_Window, &vkDrawableW, &vkDrawableH);
     if (!pl_swapchain_resize(m_Swapchain, &vkDrawableW, &vkDrawableH)) {
+        traceStep("resize", false);
         // Swapchain (re)creation can fail while the window is occluded.
         return false;
     }
+    traceStep("resize", true);
 
     if (!pl_swapchain_start_frame(m_Swapchain, &m_SwapchainFrame)) {
+        traceStep("start_frame", false);
         return false;
+    }
+    if (trace) {
+        const auto fbo = m_SwapchainFrame.fbo;
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "PLVK swapchain: start_frame ok format=%s %dx%d primaries=%d transfer=%d",
+                    fbo && fbo->params.format ? fbo->params.format->name : "?",
+                    fbo ? fbo->params.w : 0, fbo ? fbo->params.h : 0,
+                    int(m_SwapchainFrame.color_space.primaries),
+                    int(m_SwapchainFrame.color_space.transfer));
     }
 
     m_HasPendingSwapchainFrame = true;
@@ -2375,10 +2480,9 @@ VrrPrepareResult PlVkRenderer::activatePreparedFrame(
     m_GpuTracePts = frame->pts;
     m_GpuTraceOutputUs = uint64_t(frame->pkt_dts);
     // The preparation thread never touches the swapchain or its lock pair.
-    if (!pl_color_space_equal(&image->sourceColor, &m_LastColorspace)) {
-        m_LastColorspace = image->sourceColor;
-        pl_swapchain_colorspace_hint(m_Swapchain, &m_LastColorspace);
-    }
+    // The hint itself is applied in acquirePendingSwapchainFrame(), after any
+    // unpresented image has been submitted.
+    updateSwapchainColorspace(image->sourceColor, "vrr-activate");
     const bool windowChanged = m_VrrWindowChangePending.exchange(false);
     if (windowChanged && m_VulkanTiming) m_VulkanTiming->reset();
 #ifdef HAS_WAYLAND
@@ -3028,24 +3132,16 @@ void PlVkRenderer::renderFrameWithCaptureTiming(AVFrame *frame, const CapturePre
         return;
     }
 
-    // Adjust the swapchain if the colorspace of incoming frames has changed
-    if (!pl_color_space_equal(&mappedFrame.color, &m_LastColorspace)) {
-        m_LastColorspace = mappedFrame.color;
-        SDL_assert(pl_color_space_equal(&mappedFrame.color, &m_LastColorspace));
-
-#ifdef Q_OS_DARWIN
-        // There is a gamma mismatch on macOS between what libplacebo thinks BT.709
-        // should use and what the Metal layer actually displays. Use sRGB for the
-        // swapchain when the incoming frames are BT.709 as a workaround.
-        if (pl_color_space_equal(&mappedFrame.color, &pl_color_space_bt709)) {
-            pl_swapchain_colorspace_hint(m_Swapchain, &pl_color_space_srgb);
-        }
-        else
-#endif
-        {
-            pl_swapchain_colorspace_hint(m_Swapchain, &mappedFrame.color);
-        }
-    }
+    // Adjust the swapchain if the colorspace of incoming frames has changed.
+    // The hint is only recorded here and applied by the next call to
+    // acquirePendingSwapchainFrame(). Normally this frame's swapchain image is
+    // already started and holds libplacebo's swapchain lock, so the frame is
+    // rendered into the current target (libplacebo maps the source to that
+    // target's colorspace). In the deferred VRR path no image is held yet:
+    // presentAdaptive() acquires one for this same frame, applying the hint
+    // first, and cancels the frame if the new format no longer matches the
+    // prepared texture.
+    updateSwapchainColorspace(mappedFrame.color, "render");
 
     pl_frame_from_swapchain(&targetFrame, &m_SwapchainFrame);
 

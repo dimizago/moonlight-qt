@@ -144,6 +144,18 @@ private:
     void selectPresentationMode(PDECODER_PARAMETERS params);
     void selectLegacyPresentMode(PDECODER_PARAMETERS params);
     bool acquirePendingSwapchainFrame(const char* earlyRenderFailureMessage);
+    // Swapchain colorspace changes. A hint is only recorded here and applied
+    // by applyPendingSwapchainColorspace() before the next image is acquired,
+    // never while a started frame holds libplacebo's swapchain lock.
+    void updateSwapchainColorspace(const pl_color_space& source, const char* site);
+    void applyPendingSwapchainColorspace();
+    bool m_SwapchainColorspacePending = false;
+    // Diagnostics: MOONLIGHT_PLVK_SWAPCHAIN_TRACE=1 logs every swapchain
+    // operation; otherwise the acquire attempts following a colorspace
+    // change are logged.
+    int m_SwapchainTraceFrames = 0;
+    bool m_SwapchainTraceAlways = false;
+    bool swapchainTraceActive() const { return m_SwapchainTraceAlways || m_SwapchainTraceFrames > 0; }
     bool acquireVrrSwapchainFrame();
     bool waitForScheduledPresentSlot();
     void recoverFromScheduledPresentationFailure(const char* reason);
