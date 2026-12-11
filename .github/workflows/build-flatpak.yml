@@ -76,10 +76,16 @@ jobs:
         run: |
           args=()
           if [[ "$CI_VERSION" == *-daily.* ]]; then args+=(--nightly); fi
+          # Fork-only: build the checked-out source instead of fetching the
+          # commit from the upstream repository, which does not have it.
+          args+=(--local-source "$GITHUB_WORKSPACE")
+          # The detached checkout is not reachable from any ref, and
+          # flatpak-builder only mirrors refs.
+          git -C "$GITHUB_WORKSPACE" update-ref refs/heads/fork-flatpak-source HEAD
           python3 scripts/prepare-flatpak.py "$SOURCE_SHA" "$CI_VERSION" "${args[@]}"
       - name: Build Flatpak
         run: |
-          dbus-run-session -- flatpak run --env=CCACHE_DIR="$CCACHE_DIR" --env=CCACHE_MAXSIZE=512M org.flatpak.Builder --user --force-clean --sandbox --ccache --jobs="$BUILD_JOBS" --rebuild-on-sdk-change \
+          dbus-run-session -- flatpak run --env=CCACHE_DIR="$CCACHE_DIR" --env=CCACHE_MAXSIZE=512M org.flatpak.Builder --user --force-clean --ccache --jobs="$BUILD_JOBS" --rebuild-on-sdk-change \
             --install-deps-from=flathub --repo=flatpak-repo flatpak-build \
             packaging/flatpak/com.moonlight_stream.Moonlight.json
           flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
